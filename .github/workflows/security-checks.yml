@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   dependency-review:
-    uses: Cosmos-SincoERP/.github/.github/workflows/_reusable-dependency-review.yml@v1
+    uses: ./.github/workflows/_reusable-dependency-review.yml
 
   secret-scan:
     uses: Cosmos-SincoERP/.github/.github/workflows/_reusable-secret-scan.yml@v1
