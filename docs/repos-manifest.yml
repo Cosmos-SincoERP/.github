@@ -98,7 +98,7 @@ repos:
 
   # creado por create-repo (baseline)
   - name: Cosmos.Componentes.Front
-    stack: github-actions
+    stack: node-bun
     consumes: [reusables, dependabot]
 
   # creado por create-repo (baseline)
