@@ -22,7 +22,13 @@ OLD_REUSABLES="$ORG/Cosmos.PlatformWorkflows"
 NEW_REUSABLES="$SELF_REPO"
 MANIFEST="docs/repos-manifest.yml"
 TEMPLATES_DIR="docs/templates"
-BRANCH_NAME="chore/sync-governance-${SYNC_SHA:0:7}"
+# Una sola rama por repo consumidor, reescrita desde main en cada sync: el sync
+# escribe el estado deseado completo, así que el PR más nuevo siempre contiene a
+# los anteriores. Con una rama por SHA cada sync abría un PR nuevo y ninguno se
+# cerraba; los que quedan de ese esquema (prefijo LEGACY) se cierran al procesar
+# el repo. Cuando main ya está al día, el PR abierto se cierra y la rama se borra.
+BRANCH_NAME="chore/sync-governance"
+LEGACY_BRANCH_PREFIX="chore/sync-governance-"
 COMMIT_MSG_BASE="chore(governance): sync from $SELF_REPO@${SYNC_SHA:0:7}"
 WORK_DIR="/tmp/sync-governance-work"
 
@@ -34,6 +40,7 @@ ONLY="${ONLY:-all}"
 declare -i COUNT_PROCESSED=0
 declare -i COUNT_PR_OPENED=0
 declare -i COUNT_PR_UPDATED=0
+declare -i COUNT_PR_CLOSED=0
 declare -i COUNT_UP_TO_DATE=0
 declare -i COUNT_FAILED=0
 declare -a FAILED_REPOS=()
@@ -43,6 +50,76 @@ declare -a FAILED_REPOS=()
 log()    { echo "[$(date +%H:%M:%S)] $*"; }
 fail()   { log "ERROR: $*" >&2; }
 section(){ echo; echo "═══ $* ═══"; }
+
+# ─── Ciclo de vida de los PRs del sync ───────────────────────────────────────
+
+sync_link() { echo "[\`$SELF_REPO@${SYNC_SHA:0:7}\`](https://github.com/$SELF_REPO/commit/$SYNC_SHA)"; }
+
+comment_up_to_date() {
+  echo "Cerrado por el sync de gobernanza: \`main\` ya refleja $(sync_link), así que este PR no aporta cambios."
+}
+
+comment_superseded() {
+  echo "Reemplazado por #$1: el sync de gobernanza mantiene un solo PR por repo, en la rama \`$BRANCH_NAME\`, con el estado completo de las plantillas."
+}
+
+# Borra una rama del bot en el repo destino. Que ya no exista (borrada al
+# mergear, o nunca creada) no es un error.
+delete_branch() {
+  local owner_repo="$1" branch="$2"
+  gh api -X DELETE "repos/$owner_repo/git/refs/heads/$branch" >/dev/null 2>&1 || true
+}
+
+# Cierra un PR del sync con un comentario y borra su rama.
+# En DRY_RUN solo informa (y cuenta) lo que cerraría.
+# Args: owner_repo, pr_number, branch, comment
+close_sync_pr() {
+  local owner_repo="$1" pr="$2" branch="$3" comment="$4"
+  if [ "$DRY_RUN" = "true" ]; then
+    log "  → DRY-RUN: cerraría PR #$pr ($branch)"
+    COUNT_PR_CLOSED+=1
+    return 0
+  fi
+  if gh pr close "$pr" --repo "$owner_repo" --comment "$comment" >/dev/null 2>&1; then
+    delete_branch "$owner_repo" "$branch"
+    log "  ✓ PR #$pr cerrado ($branch)"
+    COUNT_PR_CLOSED+=1
+  else
+    fail "No se pudo cerrar el PR #$pr en $owner_repo"
+    COUNT_FAILED+=1; FAILED_REPOS+=("$owner_repo (close PR #$pr failed)")
+  fi
+}
+
+# Cierra los PRs abiertos del esquema anterior, una rama por SHA.
+# Args: owner_repo, comment
+close_legacy_prs() {
+  local owner_repo="$1" comment="$2" legacy pr branch
+  if ! legacy="$(gh pr list --repo "$owner_repo" --state open --limit 500 \
+        --json number,headRefName \
+        --jq ".[] | select(.headRefName | startswith(\"$LEGACY_BRANCH_PREFIX\")) | \"\(.number) \(.headRefName)\"" 2>&1)"; then
+    fail "No se pudieron listar los PRs de $owner_repo: $legacy"
+    COUNT_FAILED+=1; FAILED_REPOS+=("$owner_repo (list legacy PRs failed)")
+    return 0
+  fi
+  while read -r pr branch; do
+    [ -z "$pr" ] && continue
+    close_sync_pr "$owner_repo" "$pr" "$branch" "$comment"
+  done <<< "$legacy"
+}
+
+# main ya refleja las plantillas: cierra el PR de la rama fija si sigue abierto
+# y borra la rama (también la que quedó tras un merge sin auto-delete).
+# Args: owner_repo
+close_current_pr() {
+  local owner_repo="$1" pr
+  pr="$(gh pr list --repo "$owner_repo" --head "$BRANCH_NAME" --state open \
+        --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+  if [ -n "$pr" ]; then
+    close_sync_pr "$owner_repo" "$pr" "$BRANCH_NAME" "$(comment_up_to_date)"
+  elif [ "$DRY_RUN" != "true" ]; then
+    delete_branch "$owner_repo" "$BRANCH_NAME"
+  fi
+}
 
 # render_dependabot, fetch_remote_file y list_remote_workflows viven en
 # lib-render.sh (source-eada arriba), compartidas con drift-check y create-repo.
@@ -135,6 +212,8 @@ process_repo() {
   # ─ Aplicar cambios ───────────────────────────────────────────────────────
   if ! $has_changes; then
     log "  → ya al día (sin cambios pendientes)"
+    close_current_pr "$owner_repo"
+    close_legacy_prs "$owner_repo" "$(comment_up_to_date)"
     COUNT_UP_TO_DATE+=1
     COUNT_PROCESSED+=1
     return 0
@@ -143,6 +222,7 @@ process_repo() {
   if [ "$DRY_RUN" = "true" ]; then
     log "  → DRY-RUN: ${#change_summary[@]} cambio(s) detectado(s), no se abre PR"
     for line in "${change_summary[@]}"; do log "      $line"; done
+    close_legacy_prs "$owner_repo" "(dry-run)"
     COUNT_PROCESSED+=1
     return 0
   fi
@@ -178,13 +258,9 @@ apply_changes() {
   git config user.email "governance-sync@cosmos-sincoerp.local"
   git config user.name "cosmos-governance-sync[bot]"
 
-  # Si la rama del bot ya existe en remoto, traerla; si no, crearla desde main
-  if git ls-remote --exit-code --heads origin "$BRANCH_NAME" >/dev/null 2>&1; then
-    git fetch --depth 1 origin "$BRANCH_NAME":"$BRANCH_NAME" || true
-    git checkout "$BRANCH_NAME"
-  else
-    git checkout -b "$BRANCH_NAME"
-  fi
+  # La rama sale siempre de main y se reescribe con push forzado: lo que tuviera
+  # antes (un sync anterior, un "Update branch" desde la UI) queda reemplazado.
+  git checkout -b "$BRANCH_NAME"
 
   # Copiar archivos desde el workdir staged sobre el clone
   if [ -d "$workdir/.github" ]; then
@@ -195,13 +271,15 @@ apply_changes() {
   git add -A
   if git diff --cached --quiet; then
     log "  → sin diff efectivo tras clone (cambios ya en main); skip"
+    close_current_pr "$owner_repo"
+    close_legacy_prs "$owner_repo" "$(comment_up_to_date)"
     cd - >/dev/null
     return 0
   fi
 
   git commit -m "$COMMIT_MSG_BASE"
 
-  if ! git push --force-with-lease origin "$BRANCH_NAME"; then
+  if ! git push --force origin "$BRANCH_NAME"; then
     fail "Push falló para $owner_repo"
     COUNT_FAILED+=1; FAILED_REPOS+=("$owner_repo (push failed)")
     cd - >/dev/null
@@ -225,19 +303,27 @@ Este repo es **gestionado** vía el sync workflow de \`$SELF_REPO\`. Cuando una 
 
 - Si los checks pasan: mergear (auto-merge si está habilitado).
 - Si algo falla: ver logs del check; en caso de bug del sync, abrir issue en [\`$SELF_REPO\`](https://github.com/$SELF_REPO/issues).
-- No editar este PR a mano — el sync lo regenerará.
+- No editar este PR a mano: cada sync reescribe la rama \`$BRANCH_NAME\` desde \`main\`, y si \`main\` ya refleja las plantillas lo cierra solo.
 
 > Generado por sync-governance.yml
 EOF
 )"
 
-  local existing_pr
-  existing_pr="$(gh pr list --repo "$owner_repo" --head "$BRANCH_NAME" --state open --json number --jq '.[0].number' 2>/dev/null || echo "")"
+  local existing_pr current_pr=""
+  existing_pr="$(gh pr list --repo "$owner_repo" --head "$BRANCH_NAME" --state open --json number --jq '.[0].number // empty' 2>/dev/null || echo "")"
 
   if [ -n "$existing_pr" ]; then
-    gh pr edit "$existing_pr" --repo "$owner_repo" --body "$pr_body" >/dev/null
-    log "  ✓ PR #$existing_pr actualizado en $owner_repo"
-    COUNT_PR_UPDATED+=1
+    # El título lleva el SHA del sync: se actualiza junto con el cuerpo.
+    if gh pr edit "$existing_pr" --repo "$owner_repo" \
+        --title "$COMMIT_MSG_BASE" --body "$pr_body" >/dev/null; then
+      log "  ✓ PR #$existing_pr actualizado en $owner_repo"
+      COUNT_PR_UPDATED+=1
+    else
+      # El push ya dejó la rama al día; solo quedaron viejos el título y el cuerpo.
+      fail "PR #$existing_pr: no se pudo actualizar título/cuerpo en $owner_repo"
+      COUNT_FAILED+=1; FAILED_REPOS+=("$owner_repo (PR edit failed)")
+    fi
+    current_pr="$existing_pr"
   else
     # No usar --label aquí: si la label no existe en el repo destino, gh
     # aborta la creación entera (no solo la asignación de label). Crearla
@@ -254,11 +340,22 @@ EOF
         --label "governance-sync" 2>&1)"; then
       log "  ✓ PR abierto: $pr_output"
       COUNT_PR_OPENED+=1
+      # gh imprime la URL del PR en la última línea (antes puede haber avisos);
+      # el número es su último segmento.
+      current_pr="$(printf '%s\n' "$pr_output" | tail -n 1)"
+      current_pr="${current_pr##*/}"
+      [[ "$current_pr" =~ ^[0-9]+$ ]] || current_pr=""
     else
       fail "PR create falló para $owner_repo:"
       printf '%s\n' "$pr_output" | sed 's/^/      /'
       COUNT_FAILED+=1; FAILED_REPOS+=("$owner_repo (PR create failed)")
     fi
+  fi
+
+  # Los PRs del esquema anterior se cierran solo si hay un PR vigente que los
+  # reemplace: si el create falló, siguen siendo lo único que lleva el cambio.
+  if [ -n "$current_pr" ]; then
+    close_legacy_prs "$owner_repo" "$(comment_superseded "$current_pr")"
   fi
 
   cd - >/dev/null
@@ -269,6 +366,14 @@ EOF
 main() {
   if [ ! -f "$MANIFEST" ]; then
     fail "Manifest no encontrado: $MANIFEST"
+    exit 1
+  fi
+
+  # Con una sola rama por repo, un sync parcial reescribiría el PR sin el resto
+  # de las plantillas. ONLY queda para inspeccionar en dry-run; TARGET_REPO sí
+  # vale en un sync real, porque escribe el estado completo de ese repo.
+  if [ "$DRY_RUN" != "true" ] && [ "$ONLY" != "all" ]; then
+    fail "ONLY=$ONLY solo se admite con DRY_RUN=true: un sync real escribe todas las plantillas"
     exit 1
   fi
 
@@ -309,6 +414,7 @@ main() {
   log "Al día:        $COUNT_UP_TO_DATE"
   log "PRs abiertos:  $COUNT_PR_OPENED"
   log "PRs actualiz:  $COUNT_PR_UPDATED"
+  log "PRs cerrados:  $COUNT_PR_CLOSED"
   log "Fallidos:      $COUNT_FAILED"
   if [ ${#FAILED_REPOS[@]} -gt 0 ]; then
     log "Detalles de fallidos:"
@@ -324,10 +430,11 @@ main() {
       echo "- Al día: **$COUNT_UP_TO_DATE**"
       echo "- PRs abiertos: **$COUNT_PR_OPENED**"
       echo "- PRs actualizados: **$COUNT_PR_UPDATED**"
+      echo "- PRs cerrados: **$COUNT_PR_CLOSED**"
       echo "- Fallidos: **$COUNT_FAILED**"
       if [ "$DRY_RUN" = "true" ]; then
         echo
-        echo "> ⚠️ DRY-RUN — no se abrieron PRs reales."
+        echo "> ⚠️ DRY-RUN — no se abrieron ni cerraron PRs reales; los cerrados son los que cerraría."
       fi
     } >> "$GITHUB_STEP_SUMMARY"
   fi
