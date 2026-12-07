@@ -25,7 +25,7 @@ on:
         type: string
         default: ''
       only:
-        description: 'Limitar el alcance del sync'
+        description: 'Limitar el alcance del sync (distinto de all solo con dry_run)'
         type: choice
         default: 'all'
         options:
