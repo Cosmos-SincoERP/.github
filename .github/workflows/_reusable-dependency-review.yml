@@ -8,7 +8,13 @@ name: Dependency Review (trivy)
 #
 # Trivy es verified creator en GitHub Marketplace, no requiere licencia y
 # escanea filesystem detectando lockfiles y manifests (nuget, npm, pip,
-# go.mod, Cargo.toml, Gemfile.lock, etc.) además de Dockerfiles y IaC.
+# go.mod, Cargo.toml, Gemfile.lock, etc.).
+#
+# Con el default `scanners: vuln` solo mira dependencias. Un repo que no tiene
+# lockfiles (p. ej. solo Terraform) pasa en verde sin escanear nada: el log dice
+# "Supported files for scanner(s) not found". Esos repos pasan `misconfig`
+# (Terraform, Dockerfiles, Kubernetes…) o `vuln,misconfig`. Las excepciones
+# aceptadas van en un `.trivyignore` en la raíz del consumidor, que Trivy lee solo.
 #
 # Pinning por SHA exacto porque Trivy no publica tag mayor móvil (`@v0` no
 # existe, solo tags específicos como `@v0.36.0`). Dependabot github-actions
@@ -29,6 +35,10 @@ on:
         description: "Ignorar vulnerabilidades sin fix disponible upstream."
         type: boolean
         default: true
+      scanners:
+        description: "Escáneres de Trivy (CSV: vuln, misconfig, secret, license). Un repo de IaC sin lockfiles necesita misconfig."
+        type: string
+        default: "vuln"
 
 permissions:
   contents: read
@@ -55,4 +65,4 @@ jobs:
           ignore-unfixed: ${{ inputs.ignore-unfixed }}
           exit-code: "1"
           format: table
-          scanners: vuln
+          scanners: ${{ inputs.scanners }}
