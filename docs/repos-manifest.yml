@@ -300,7 +300,7 @@ repos:
     consumes: [reusables, dependabot]
     overrides:
       docker_directories:
-        - /ObligacionesPorPagar.Notificaciones.Server
+        - /ObligacionesPorPagar.Notificaciones.API
 
   - name: ObligacionesPorPagar.Radicacion
     stack: dotnet
