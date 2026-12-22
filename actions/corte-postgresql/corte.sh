@@ -65,7 +65,7 @@ escribir_resumen() {
     echo "|---|---|---|---|---|"
     printf '%s\n' "${PASOS[@]}"
     echo
-    [ -f "$TRABAJO/validacion.md" ] && cat "$TRABAJO/validacion.md"
+    if [ -f "$TRABAJO/validacion.md" ]; then cat "$TRABAJO/validacion.md"; fi
   } >> "$RESUMEN"
 }
 trap 'escribir_resumen; limpiar' EXIT
@@ -255,7 +255,7 @@ case "$FASE" in
     dump
     restaurar
     validar false
-    [ "$BORRAR_ENSAYO" = true ] && borrar_ensayo
+    if [ "$BORRAR_ENSAYO" = true ]; then borrar_ensayo; fi
     ;;
   migrar)
     detener_servicios
@@ -278,6 +278,7 @@ case "$FASE" in
       echo "$conexiones"; fin_paso "falló: hay conexiones"
       echo "::error::El origen todavía tiene conexiones. Falta redesplegar algún stack (A05)."; exit 1
     fi
+    echo "Sin conexiones de clientes en ${ORIGENES[*]}; todas en solo lectura."
     fin_paso "sin conexiones; sigue en solo lectura"
     ;;
   reabrir-origen)
