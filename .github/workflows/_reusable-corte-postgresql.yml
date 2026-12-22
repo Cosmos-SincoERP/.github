@@ -1,0 +1,199 @@
+name: Corte PostgreSQL (reusable)
+
+# Mueve las bases de un contexto de su servidor PostgreSQL de origen a otro servidor, en el runner
+# self-hosted del contexto. Envuelve la acción `actions/corte-postgresql` con el mismo gate de
+# prod que `_reusable-deploy-swarm.yml` y una confirmación escrita para las fases que cambian algo.
+#
+# Fases (input `fase`):
+#   ensayo            dump, restore y validación hacia bases <prefijo_ensayo><destino>; no toca
+#                     servicios ni el origen.
+#   migrar            servicios a 0, drenado, origen en solo lectura, dump, restore y validación.
+#   verificar-origen  después del redeploy: origen sin conexiones y en solo lectura.
+#   reabrir-origen    rollback: quita el solo lectura del origen.
+#
+# Los pasos humanos del corte (congelar los deploys, activar el flag, redesplegar, pruebas de humo)
+# no van aquí: están en el runbook del corte.
+
+concurrency:
+  # Un corte a la vez por repo y ambiente; nunca se cancela uno en curso.
+  group: corte-postgresql-${{ inputs.environment }}
+  cancel-in-progress: false
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "dev | prod. Con prod, el gate de actor es obligatorio y los recursos deben llevar el marcador prod."
+        type: string
+        required: true
+      fase:
+        description: "ensayo | migrar | verificar-origen | reabrir-origen"
+        type: string
+        required: true
+      confirmacion:
+        description: "Para migrar y reabrir-origen: el nombre del servidor de origen, escrito a mano. Las otras fases lo ignoran."
+        type: string
+        required: false
+        default: ""
+      runner_group:
+        description: "Runner group del contexto (ej. swarm-deploy-asis). Debe correr en la VM del Swarm del contexto."
+        type: string
+        required: true
+      authorized_actor_team:
+        description: "Team de la org autorizado. Obligatorio con environment=prod (fail-closed)."
+        type: string
+        required: false
+        default: ""
+      origen_servidor:
+        type: string
+        required: true
+      origen_usuario:
+        type: string
+        required: true
+      origen_key_vault:
+        type: string
+        required: true
+      origen_secreto:
+        type: string
+        required: true
+      destino_servidor:
+        type: string
+        required: true
+      destino_rol:
+        type: string
+        required: true
+      destino_key_vault:
+        type: string
+        required: true
+      destino_secreto:
+        type: string
+        required: true
+      bases:
+        description: "Pares origen:destino separados por espacio."
+        type: string
+        required: true
+      servicios:
+        description: "Servicios de Swarm a detener en la fase migrar, en orden, separados por espacio."
+        type: string
+        required: false
+        default: ""
+      prefijo_ensayo:
+        type: string
+        required: false
+        default: "ensayo_"
+      borrar_ensayo:
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      ACTOR_GATE_TOKEN:
+        description: "Token que lee los members de la org, para el gate de actor. Obligatorio con environment=prod."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validar fase, confirmación y coherencia de ambiente
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          FASE: ${{ inputs.fase }}
+          CONFIRMACION: ${{ inputs.confirmacion }}
+          ORIGEN: ${{ inputs.origen_servidor }}
+          RECURSOS: >-
+            runner_group=${{ inputs.runner_group }}
+            origen_servidor=${{ inputs.origen_servidor }}
+            origen_key_vault=${{ inputs.origen_key_vault }}
+            destino_servidor=${{ inputs.destino_servidor }}
+            destino_key_vault=${{ inputs.destino_key_vault }}
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT" in dev|prod) ;; *) echo "::error::environment debe ser dev o prod."; exit 1 ;; esac
+          case "$FASE" in
+            ensayo|verificar-origen) ;;
+            migrar|reabrir-origen)
+              if [ "$CONFIRMACION" != "$ORIGEN" ]; then
+                echo "::error::La fase $FASE cambia el origen. Escribe el nombre del servidor de origen ($ORIGEN) en la confirmación."
+                exit 1
+              fi ;;
+            *) echo "::error::Fase no válida: $FASE"; exit 1 ;;
+          esac
+          incoherentes=()
+          for par in $RECURSOS; do
+            marcado=false; case "${par#*=}" in *prod*) marcado=true ;; esac
+            esperado=false; [ "$ENVIRONMENT" = prod ] && esperado=true
+            [ "$marcado" = "$esperado" ] || incoherentes+=("$par")
+          done
+          if [ ${#incoherentes[@]} -gt 0 ]; then
+            echo "::error::Recursos incoherentes con environment=$ENVIRONMENT: ${incoherentes[*]}. Denegado (fail-closed)."
+            exit 1
+          fi
+          echo "Fase $FASE en $ENVIRONMENT: OK"
+
+      # Mismo gate A5 que `_reusable-deploy-swarm.yml`: prod ⇒ team, main y workflow_dispatch.
+      - name: Gate de actor autorizado
+        if: inputs.authorized_actor_team != '' || inputs.environment == 'prod'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ACTOR_GATE_TOKEN }}
+          ORG: ${{ github.repository_owner }}
+          TEAM: ${{ inputs.authorized_actor_team }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$ENVIRONMENT" = prod ] && [ -z "${TEAM:-}" ]; then
+            echo "::error::environment=prod exige 'authorized_actor_team'. Denegado (fail-closed)."; exit 1
+          fi
+          if [ "$ENVIRONMENT" = prod ] && [ "$REF" != refs/heads/main ]; then
+            echo "::error::prod solo desde refs/heads/main (ref actual: ${REF}). Denegado."; exit 1
+          fi
+          if [ "$ENVIRONMENT" = prod ] && [ "$EVENT_NAME" != workflow_dispatch ]; then
+            echo "::error::prod solo por workflow_dispatch (evento actual: ${EVENT_NAME}). Denegado."; exit 1
+          fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::gate activo pero falta el secret ACTOR_GATE_TOKEN (pásalo con 'secrets: inherit'). Denegado."; exit 1
+          fi
+          check_member() {
+            local st
+            st="$(gh api "orgs/${ORG}/teams/${TEAM}/memberships/$1" --jq .state 2>/dev/null || true)"
+            [ "$st" = active ] || { echo "::error::'$1' no es miembro activo de '${ORG}/${TEAM}'. Denegado."; exit 1; }
+          }
+          check_member "$ACTOR"
+          if [ -n "${TRIGGERING_ACTOR:-}" ] && [ "$TRIGGERING_ACTOR" != "$ACTOR" ]; then
+            check_member "$TRIGGERING_ACTOR"
+          fi
+          echo "Actor autorizado por '${ORG}/${TEAM}'."
+
+  corte:
+    name: Corte PostgreSQL · ${{ inputs.fase }}
+    needs: gate
+    runs-on:
+      group: ${{ inputs.runner_group }}
+      labels: [self-hosted, azure, swarm-deploy]
+    timeout-minutes: 120
+    steps:
+      - uses: Cosmos-SincoERP/.github/actions/corte-postgresql@v1
+        with:
+          fase: ${{ inputs.fase }}
+          origen_servidor: ${{ inputs.origen_servidor }}
+          origen_usuario: ${{ inputs.origen_usuario }}
+          origen_key_vault: ${{ inputs.origen_key_vault }}
+          origen_secreto: ${{ inputs.origen_secreto }}
+          destino_servidor: ${{ inputs.destino_servidor }}
+          destino_rol: ${{ inputs.destino_rol }}
+          destino_key_vault: ${{ inputs.destino_key_vault }}
+          destino_secreto: ${{ inputs.destino_secreto }}
+          bases: ${{ inputs.bases }}
+          servicios: ${{ inputs.servicios }}
+          prefijo_ensayo: ${{ inputs.prefijo_ensayo }}
+          borrar_ensayo: ${{ inputs.borrar_ensayo }}
