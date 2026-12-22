@@ -1,0 +1,85 @@
+name: Corte PostgreSQL (dump, restore y validación)
+description: >-
+  Mueve las bases de un contexto de su servidor Azure PostgreSQL Flexible de origen a otro
+  servidor: detiene servicios de Swarm, comprueba el drenado de Wolverine, pone el origen en
+  solo lectura, hace el dump con cliente 18, restaura sin --create como el rol del contexto y
+  valida contra un inventario de solo lectura. También ensaya, verifica el origen y lo reabre.
+
+# Corre en el runner self-hosted del contexto: necesita docker (el cliente PostgreSQL va en
+# contenedor), az con identidad administrada de la VM (lee las contraseñas del Key Vault) y,
+# para la fase migrar, ser nodo manager del Swarm del contexto. Úsala desde
+# `_reusable-corte-postgresql.yml`, que agrega el gate de prod.
+#
+# Los scripts de validación (sql/) son consultas genéricas de solo lectura sobre pg_catalog,
+# Marten y Wolverine: no llevan hosts, bases ni secretos.
+
+inputs:
+  fase:
+    description: "ensayo | migrar | verificar-origen | reabrir-origen"
+    required: true
+  origen_servidor:
+    description: "Nombre del servidor de origen (sin .postgres.database.azure.com)."
+    required: true
+  origen_usuario:
+    description: "Administrador del servidor de origen."
+    required: true
+  origen_key_vault:
+    description: "Key Vault con la contraseña del administrador de origen."
+    required: true
+  origen_secreto:
+    description: "Nombre del secreto con la contraseña del administrador de origen."
+    required: true
+  destino_servidor:
+    description: "Nombre del servidor de destino."
+    required: true
+  destino_rol:
+    description: "Rol del contexto en el destino, dueño de sus bases. Restaura y valida con él."
+    required: true
+  destino_key_vault:
+    description: "Key Vault con la contraseña del rol de destino."
+    required: true
+  destino_secreto:
+    description: "Nombre del secreto con la contraseña del rol de destino."
+    required: true
+  bases:
+    description: "Pares origen:destino separados por espacio. Ej: 'asistentedb:asistentedb tenantprovisioningdb:asis_tenantprovisioningdb'"
+    required: true
+  servicios:
+    description: "Servicios de Swarm a detener en la fase migrar, en orden de detención, separados por espacio."
+    required: false
+    default: ""
+  prefijo_ensayo:
+    description: "Prefijo de las bases de destino en la fase ensayo. Deben existir, vacías y del rol de destino."
+    required: false
+    default: "ensayo_"
+  borrar_ensayo:
+    description: "Borrar las bases de ensayo al terminar."
+    required: false
+    default: "true"
+  imagen_postgres:
+    description: "Imagen con el cliente PostgreSQL (versión del destino o mayor)."
+    required: false
+    default: "postgres:18"
+
+runs:
+  using: composite
+  steps:
+    - name: Corte PostgreSQL · ${{ inputs.fase }}
+      shell: bash
+      env:
+        FASE: ${{ inputs.fase }}
+        ORIGEN_SERVIDOR: ${{ inputs.origen_servidor }}
+        ORIGEN_USUARIO: ${{ inputs.origen_usuario }}
+        ORIGEN_KEY_VAULT: ${{ inputs.origen_key_vault }}
+        ORIGEN_SECRETO: ${{ inputs.origen_secreto }}
+        DESTINO_SERVIDOR: ${{ inputs.destino_servidor }}
+        DESTINO_ROL: ${{ inputs.destino_rol }}
+        DESTINO_KEY_VAULT: ${{ inputs.destino_key_vault }}
+        DESTINO_SECRETO: ${{ inputs.destino_secreto }}
+        BASES: ${{ inputs.bases }}
+        SERVICIOS: ${{ inputs.servicios }}
+        PREFIJO_ENSAYO: ${{ inputs.prefijo_ensayo }}
+        BORRAR_ENSAYO: ${{ inputs.borrar_ensayo }}
+        IMAGEN_POSTGRES: ${{ inputs.imagen_postgres }}
+        DIR_SCRIPTS: ${{ github.action_path }}
+      run: bash "$GITHUB_ACTION_PATH/corte.sh"
