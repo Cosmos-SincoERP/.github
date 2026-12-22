@@ -71,17 +71,19 @@ escribir_resumen() {
 trap 'escribir_resumen; limpiar' EXIT
 
 # ─── Credenciales ───────────────────────────────────────────────────────────
+# secreto <variable> <key vault> <nombre>: deja el valor en la variable y lo enmascara. El valor no
+# pasa por una sustitución de comandos: todo lo que la función escribe en stdout quedaría dentro.
 secreto() {
-  local v
-  v="$(az keyvault secret show --vault-name "$1" --name "$2" --query value -o tsv)"
-  [ -n "$v" ] || { echo "::error::El secreto $2 de $1 está vacío o no se pudo leer."; exit 1; }
-  echo "::add-mask::$v"
-  printf '%s' "$v"
+  local -n destino_var="$1"
+  destino_var="$(az keyvault secret show --vault-name "$2" --name "$3" --query value -o tsv)"
+  [ -n "$destino_var" ] || { echo "::error::El secreto $3 de $2 está vacío o no se pudo leer."; exit 1; }
+  echo "::add-mask::$destino_var"
 }
 paso "Credenciales del Key Vault"
 az login --identity --output none
-PGPASSWORD_ORIGEN="$(secreto "$ORIGEN_KEY_VAULT" "$ORIGEN_SECRETO")"
-PGPASSWORD_DESTINO="$(secreto "$DESTINO_KEY_VAULT" "$DESTINO_SECRETO")"
+PGPASSWORD_ORIGEN=""; PGPASSWORD_DESTINO=""
+secreto PGPASSWORD_ORIGEN "$ORIGEN_KEY_VAULT" "$ORIGEN_SECRETO"
+secreto PGPASSWORD_DESTINO "$DESTINO_KEY_VAULT" "$DESTINO_SECRETO"
 export PGPASSWORD_ORIGEN PGPASSWORD_DESTINO
 docker pull -q "$IMAGEN_POSTGRES" >/dev/null
 fin_paso
@@ -159,7 +161,11 @@ origen_solo_lectura() {
 
 inventario() { # inventario <origen|destino> <etiqueta> <bases...>
   local lado="$1" etiqueta="$2"; shift 2
-  pg "$lado" bash /sql/inventario.sh -e "$etiqueta" -o /w/inventario "$@"
+  if ! pg "$lado" bash /sql/inventario.sh -e "$etiqueta" -o /w/inventario "$@"; then
+    # Los .err tienen el mensaje de libpq o del SQL (sin contraseñas): se muestran antes de fallar.
+    find "$TRABAJO/inventario/$etiqueta" -name '*.err' -exec sh -c 'echo "--- $1"; head -5 "$1"' _ {} \;
+    echo "::error::El inventario de $lado falló."; exit 1
+  fi
 }
 
 dump() {
